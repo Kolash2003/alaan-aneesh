@@ -18,7 +18,7 @@ Hackathon kit (see README.md). `receipt-worker` matches uploaded receipts to car
 | 2. Wrong matches | Done, in `answers/step2.md` | No |
 | 3. Vanished receipts | Done, in `answers/step3.md` | No |
 | 4. Code fix | Done: worker/consumer.js, store.js, main.js, tests/incident.test.js (12/12 pass; the 6 new tests fail on the old code) | No |
-| 5. Infra fix | Not started | No |
+| 5. Infra fix | Done: infra/main.tf + answers/step5.md (not terraform-validated: no terraform binary here) | No |
 | 6. Observability | Not started | No |
 | 7. Postmortem | Not started | No |
 
@@ -95,6 +95,26 @@ Window: receipts uploaded 2026-12-01T00:00Z to 2026-12-04T23:59Z. Source: the `d
   - A FAILED status for poison receipts. An OOM kill can't run code, so the DLQ alarm and redrive cover it (steps 5 and 6).
   - Cleaning up the existing 460 bad rows (a data fix, see the postmortem).
 
+## Step 5 (done)
+1. **Worker sizing:** `WORKER_PROCESSES=2` (var `worker_processes`), memory 4Gi request = limit, cpu request 2, replicas 4. That gives 8 concurrent receipts against a peak of 51 messages per 5 minutes.
+2. **Visibility timeout:** 300 → 900 (`local.visibility_timeout_seconds`). The same value goes to the pod as `VISIBILITY_TIMEOUT_SECONDS`, so the heartbeat fires every 300s.
+3. **Alerting:** a new `receipt-alerts-page` SNS topic → PagerDuty (`var.pagerduty_endpoint`).
+   - DLQ visible > 0 for 1×5min: page.
+   - Main queue oldest message age > 600s for 2×5min: page.
+   - Backlog threshold 500 → 100 (Slack).
+   - The old backlog alarm could never fire: at most 13 messages were ever visible.
+4. **Drift fix** to match `k8s/deployment.yaml`:
+   - namespace `receipts`, ECR account 384920176451;
+   - `SQS_QUEUE_URL` and `DATABASE_URL` secret added;
+   - port 9102, prometheus annotations, liveness probe, `deployment_environment` label, node selector, rolling strategy;
+   - `image_tag` has no default.
+   - The first apply needs `terraform import`.
+- **Not changed:**
+  - `maxReceiveCount` 3.
+  - `redrive_allow_policy` byQueue: already correct; live `allowAll` is drift.
+  - Container command `worker/main.js` vs live `src/main.js`: confirm with the image first.
+  - Retention, grace period, autoscaling.
+
 ## Working theory (all proven in steps 2 and 3; kept for reference)
 1. **OOM kills:** the deploy runs OCR in-process. `workerCount()` (`worker/main.js:33`) uses the host CPU count (8 on m7g.2xlarge), not the 2-CPU limit, so about 8 OCR processes share 2Gi. `k8s/kubectl_events.json` has 92 OOMKilled and 23 BackOff events.
 2. **Wrong or duplicate matches:**
@@ -121,9 +141,9 @@ Window: receipts uploaded 2026-12-01T00:00Z to 2026-12-04T23:59Z. Source: the `d
    The only alarm is on backlog and goes to Slack. Nothing pages, no DLQ alarm, no oldest-message-age alarm.
 
 ## Next
-- Step 5: infra/main.tf:
-  - Match the live deployment (namespace receipts, SQS_QUEUE_URL, replicas 3).
-  - WORKER_PROCESSES and memory.
-  - visibility_timeout.
-  - A DLQ alarm that pages.
-  - Fix the redrive permission drift.
+- Step 6: three alerts with queries + who they page:
+  - DLQ > 0 (CloudWatch).
+  - Duplicate/redelivered processing: LogQL attempt>=2 or `match saved` duration_ms > visibility.
+  - OOMKilled/restarts (PromQL kube_pod_container_status_last_terminated_reason or `worker starting` count).
+  - pg-pool errors / NO_MATCH rate.
+  - Check which Prometheus metrics exist first.
