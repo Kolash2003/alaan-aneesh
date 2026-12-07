@@ -7,6 +7,7 @@ Hackathon kit (see README.md). `receipt-worker` matches uploaded receipts to car
 - Ask the user before running `python submit.py N`: it sends answers to the event server.
 - Keep the exported names in `worker/` (`Consumer`, `workerCount`, ...): the graders call them.
 - Mistakes carry forward: step 1 numbers feed the postmortem.
+- Prometheus via the Grafana proxy `.../uid/prometheus/api/v1`; `pq.sh '<promql>'` backtests a query (first/last firing time). Metrics: container_memory_working_set_bytes, kube_pod_container_status_restarts_total, receipt_matches_saved_total, receipt_messages_processed_total{outcome}, receipt_processing_duration_seconds_*, receipt_worker_processes.
 - Scratch scripts: `/tmp/claude-1000/s/045170645610/scratchpad/` (`step1.py` reproduces the step 1 numbers; `lq.sh '<logql>' [limit] [start] [end]` queries Loki via the Grafana proxy `http://43.205.170.133:3000/api/datasources/proxy/uid/loki/...`; `show.py` prints the results).
 - Loki labels: `service_name`, `deployment_environment` (prod/uat), `namespace` (receipts/receipts-uat), `pod`, `level`. Always filter `deployment_environment="prod"`.
 
@@ -19,7 +20,7 @@ Hackathon kit (see README.md). `receipt-worker` matches uploaded receipts to car
 | 3. Vanished receipts | Done, in `answers/step3.md` | No |
 | 4. Code fix | Done: worker/consumer.js, store.js, main.js, tests/incident.test.js (12/12 pass; the 6 new tests fail on the old code) | No |
 | 5. Infra fix | Done: infra/main.tf + answers/step5.md (not terraform-validated: no terraform binary here) | No |
-| 6. Observability | Not started | No |
+| 6. Observability | Done, in `answers/step6_alerts.md` (no dashboard JSON) | No |
 | 7. Postmortem | Not started | No |
 
 ## Step 1 findings (done)
@@ -115,6 +116,19 @@ Window: receipts uploaded 2026-12-01T00:00Z to 2026-12-04T23:59Z. Source: the `d
   - Container command `worker/main.js` vs live `src/main.js`: confirm with the image first.
   - Retention, grace period, autoscaling.
 
+## Step 6 (done, all backtested; none fire 28 Nov → deploy)
+1. **Redeliveries.** LogQL `attempt >= 2` count over 15m > 0 for 10m, pages expenses on-call.
+   - First fires 12-01 09:10Z, about the first bad match at 09:19.
+   - Companion PromQL: share of receipts slower than 300s.
+2. **DLQ not empty.** CloudWatch DLQ visible > 0, pages, and support is told. First fires 12-01 23:05Z.
+3. **Container restarts.** PromQL `increase(kube_pod_container_status_restarts_total[15m]) > 0` for 10m, pages. First fires 09:10Z. A memory > 90% of the limit early warning goes to Slack.
+- **Extras:**
+  - pg-pool errors to Slack (first 10:05Z).
+  - Oldest message age (in TF).
+- **Rejected:**
+  - NO_MATCH ratio: fires before the deploy.
+  - processes > 2: the old version also ran 8.
+
 ## Working theory (all proven in steps 2 and 3; kept for reference)
 1. **OOM kills:** the deploy runs OCR in-process. `workerCount()` (`worker/main.js:33`) uses the host CPU count (8 on m7g.2xlarge), not the 2-CPU limit, so about 8 OCR processes share 2Gi. `k8s/kubectl_events.json` has 92 OOMKilled and 23 BackOff events.
 2. **Wrong or duplicate matches:**
@@ -141,9 +155,5 @@ Window: receipts uploaded 2026-12-01T00:00Z to 2026-12-04T23:59Z. Source: the `d
    The only alarm is on backlog and goes to Slack. Nothing pages, no DLQ alarm, no oldest-message-age alarm.
 
 ## Next
-- Step 6: three alerts with queries + who they page:
-  - DLQ > 0 (CloudWatch).
-  - Duplicate/redelivered processing: LogQL attempt>=2 or `match saved` duration_ms > visibility.
-  - OOMKilled/restarts (PromQL kube_pod_container_status_last_terminated_reason or `worker starting` count).
-  - pg-pool errors / NO_MATCH rate.
-  - Check which Prometheus metrics exist first.
+- Step 7: postmortem (answers/step7_postmortem.md). Use the numbers from steps 1-6.
+  - Timeline: deploy 08:59:58Z; first OOM 09:05:22Z; first bad match 09:19:23Z; first DLQ 23:05Z; customer email 4 Dec 12:42Z; incident 14:20Z.
