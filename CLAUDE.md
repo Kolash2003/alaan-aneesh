@@ -16,7 +16,7 @@ Hackathon kit (see README.md). `receipt-worker` matches uploaded receipts to car
 |------|--------|-----------|
 | 1. Triage | Done, in `answers/step1.md` | No |
 | 2. Wrong matches | Done, in `answers/step2.md` | No |
-| 3. Vanished receipts | Not started | No |
+| 3. Vanished receipts | Done, in `answers/step3.md` | No |
 | 4. Code fix | Not started | No |
 | 5. Infra fix | Not started | No |
 | 6. Observability | Not started | No |
@@ -60,7 +60,27 @@ Window: receipts uploaded 2026-12-01T00:00Z to 2026-12-04T23:59Z. Source: the `d
 - **Open:** prod saves scores of 0.52 to 0.59, below the repo's `MIN_SCORE=0.6`. Prod runs `src/main.js`, so the code may differ.
 - **Logs to use in step 3:** 27 `unexpected error on idle client` errors (a Postgres pool error, likely the false NO_MATCH via `loadCandidates` swallowing the error) and 449 `ocr low confidence` warnings.
 
-## Working theory (items 1 and 2 proven in step 2; 3 and 4 still to prove)
+## Step 3 findings (done)
+- **Chain of events:**
+  - A big multi-page receipt is processed by the in-process OCR, with 8 processes sharing a 2Gi pod.
+  - The whole container is OOMKilled before the message is deleted.
+  - The message comes back after 300s, and the next pod is OOMKilled too.
+  - On the 4th receive, SQS moves it to the DLQ (`maxReceiveCount=3`).
+  - The receipt stays PROCESSING forever, because nothing reads or alarms on the DLQ.
+- **Example:** `rcp_hbk4d9nsb1f9` (7 pages). It was received at 06:28:39, 06:33:39 and 06:38:40 on 2 Dec, and its pod was OOMKilled each time (06:29:08 g09hs, 06:33:59 z9j63, 06:38:59 14fsk).
+- **First DLQ message:** `rcp_b8z8vff876rp` (24 pages), at 2026-12-01 ~23:05Z.
+- **Page counts:** 20 of the 25 stuck receipts have more than 4 pages. That is about 2 in 100 of all receipts over 4 pages (20 of 435).
+- **Count:** 22 of the 25 reached attempt 3 in Loki without an ack. The other 3 lost the attempt 3 log line in the kill.
+- **DLQ size:** 28 = the 25 stuck + already-matched receipts whose retries died (e.g. `rcp_sq3xaqwf10c6`).
+- **Each OOM kill also takes down 7 other in-flight messages**, which feeds the step 2 duplicates.
+- **Urgency:** a standard queue keeps a moved message's original timestamp, and the DLQ keeps messages 14 days. The first messages expire around 15 Dec, so redrive them after the memory fix and before then. The auditors arrive 14 Dec.
+- **False NO_MATCH (28 receipts, including all 3 inbox examples):**
+  - A Postgres pool error (`logger=pg-pool msg="unexpected error on idle client"`, 27 times, none before the deploy) is swallowed by `loadCandidates` (`consumer.js:55-61`), which returns `[]`.
+  - The worker then saves NO_MATCH and acks, so the receipt is never retried.
+  - 27 of 28 were preceded by that error on the same pod+proc within 10 min.
+  - Not a currency problem.
+
+## Working theory (all proven in steps 2 and 3; kept for reference)
 1. **OOM kills:** the deploy runs OCR in-process. `workerCount()` (`worker/main.js:33`) uses the host CPU count (8 on m7g.2xlarge), not the 2-CPU limit, so about 8 OCR processes share 2Gi. `k8s/kubectl_events.json` has 92 OOMKilled and 23 BackOff events.
 2. **Wrong or duplicate matches:**
    - Slow OCR or a killed process takes longer than the 300s visibility timeout, so SQS redelivers the message and two processes handle the same receipt.
@@ -86,4 +106,9 @@ Window: receipts uploaded 2026-12-01T00:00Z to 2026-12-04T23:59Z. Source: the `d
    The only alarm is on backlog and goes to Slack. Nothing pages, no DLQ alarm, no oldest-message-age alarm.
 
 ## Next
-- Step 3: tie the DLQ messages to the PROCESSING receipts.
+- Step 4: code fix + tests that fail on the old code. Ideas:
+  - `workerCount` from the cgroup CPU limit or an env var.
+  - Idempotency: skip a receipt that is already MATCHED or NO_MATCH, and upsert in saveMatch.
+  - Heartbeat `changeVisibility` while processing.
+  - `loadCandidates` must throw (don't ack).
+  - Optionally enforce MIN_SCORE.
