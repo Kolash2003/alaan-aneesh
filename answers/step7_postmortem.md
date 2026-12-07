@@ -67,6 +67,40 @@ Causes 1 and 2 started the incident; 3, 4 and 5 turned slowness into wrong data;
 - **The code allowed silent failure:** non-repeatable saves, swallowed database errors, and no safe status for failed receipts.
 - **Terraform had drifted from production:** namespace, image account, environment variables and missing secrets.
 
+## Long-term fix: take OCR out of the matching worker
+
+The step 4 and 5 fixes make the current design safe, but they don't fix the design itself.
+Right now one process does two very different jobs, one after the other, for the same message:
+
+- **OCR:** reads the receipt image. It is slow, uses a lot of memory and can crash on a big file.
+- **Check and save:** finds the right card transaction and saves the match. It is fast and small,
+  but it must never run twice at the same time.
+
+Because they share one process and one message, every OCR problem became a matching problem. When OCR was slow, the message
+timed out and a second worker matched the same receipt. When OCR ran out of memory, the crash also killed the 7 other receipts
+being matched in that pod.
+
+**Stage 1: split them inside the worker (small change).**
+1. OCR reads the receipt, saves the result (amount, date, merchant, currency) on the receipt, keyed by `attachment_id`, and
+   sets the status to `OCR_DONE`.
+2. It then sends a new message to a separate `receipt-matching` queue.
+3. The matcher only reads the saved values. It does no OCR, so it finishes in seconds with little memory, and its short
+   visibility timeout is never at risk.
+4. A retry of one step doesn't redo the other. A matching retry doesn't run OCR again, and an OCR retry reuses the saved result.
+
+**Stage 2: move OCR into its own service.**
+1. Run a separate `receipt-ocr` deployment with its own queue, DLQ, memory limit and alarms. Size it for one receipt per
+   process, and scale it on queue depth.
+2. Send big receipts (more than 4 pages) to their own queue and pods with more memory, or OCR them one page at a time.
+   In the incident, 20 of the 25 stuck receipts had more than 4 pages.
+3. When OCR gives up on a receipt, mark it `OCR_FAILED` and show the customer "We couldn't read this receipt, please re-upload
+   or enter the details". Today that receipt stays on "Processing" forever.
+4. The matcher stays a small, boring service, and a bad file can no longer touch it.
+
+**What it costs:** one more service and queue to run and watch, and a few extra seconds per receipt for the second hop.
+Saving the OCR result must also be safe to repeat (keyed by `attachment_id`). Going back to the old vendor OCR API is the
+quick version of stage 2, if the reason for moving OCR in-house allows it.
+
 ## Action items
 
 | Action | Owner | Priority |
@@ -81,5 +115,6 @@ Causes 1 and 2 started the incident; 3, 4 and 5 turned slowness into wrong data;
 | Page on: retries (attempt ≥ 2), dead-letter queue not empty, container restarts, oldest message age | Expenses engineering | P1 |
 | Pre-release check for changes to resource use: load test in UAT with large multi-page receipts; watch restarts and retries for 1 h after deploy | Expenses engineering | P1 |
 | Detect Terraform drift in CI (`terraform plan` on a schedule) | Platform | P2 |
-| Move OCR to its own service or a separate queue for large receipts, so one big file can't kill other receipts | Expenses engineering | P2 |
+| Split OCR from matching: OCR saves its result and sends a message to a separate matching queue (stage 1 above) | Expenses engineering | P1 |
+| Move OCR into its own service with its own queue, memory and alarms; send big receipts to a separate queue; mark failed receipts `OCR_FAILED` (stage 2 above) | Expenses engineering + Platform | P2 |
 | Explain why production saved matches below the 0.6 minimum score (`src/main.js` in prod vs `worker/main.js` in the repo) | Expenses engineering | P2 |

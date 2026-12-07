@@ -15,7 +15,11 @@ class StoreError extends Error {
   }
 }
 
-/** saveMatch refused: the receipt already has a result, or the transaction belongs to another receipt. */
+/**
+ * Thrown by saveMatch when it refuses to save.
+ * reason 'receipt': this receipt already has a result.
+ * reason 'transaction': this transaction is already matched to another receipt.
+ */
 class MatchConflict extends StoreError {
   constructor(message, reason) {
     super(message);
@@ -88,9 +92,11 @@ class Store {
   }
 
   /**
-   * Insert-if-absent, checked and written in one step so concurrent workers can't both win.
-   * Postgres equivalent: UNIQUE (receipt_id), plus a partial UNIQUE (transaction_id) WHERE status = 'MATCHED',
-   * with the unique violation mapped to MatchConflict.
+   * Before, this always added a new row, so one receipt could end up with two matches.
+   * Now it only saves if the receipt has no result yet and the transaction is free.
+   * The check and the save happen together, so two workers can't both win.
+   * In Postgres this needs two unique indexes: one on receipt_id, and one on
+   * transaction_id for MATCHED rows. A unique violation should become a MatchConflict.
    */
   async saveMatch(receiptId, transactionId, status, { score = null, messageId = null, now = new Date() } = {}) {
     await roundTrip();

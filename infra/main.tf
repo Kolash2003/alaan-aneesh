@@ -36,17 +36,21 @@ variable "environment" {
   default = "prod"
 }
 
+# No default on purpose: the old default was not the image that runs in prod.
+# Set it to a build that has the worker fix.
 variable "image_tag" {
   type        = string
   description = "Image to run. No default: set it to a build that contains the step 4 worker fix."
 }
 
+# Before, nothing paged anyone. The new DLQ and message-age alarms page on-call through this.
 variable "pagerduty_endpoint" {
   type        = string
   description = "PagerDuty CloudWatch integration URL for the expenses on-call (receipt-worker owners)."
   sensitive   = true
 }
 
+# The pod used to start 8 processes (one per machine CPU) and ran out of memory. 2 is enough.
 variable "worker_processes" {
   type        = number
   default     = 2
@@ -54,7 +58,10 @@ variable "worker_processes" {
 }
 
 locals {
-  namespace                  = "receipts"
+  # The live deployment is in "receipts", not "expenses".
+  namespace = "receipts"
+  # Was 300s. Slow receipts took longer than that, so SQS sent them to a second worker.
+  # The worker reads the same value (VISIBILITY_TIMEOUT_SECONDS) so the two never differ.
   visibility_timeout_seconds = 900
 
   tags = {
@@ -102,6 +109,7 @@ resource "aws_sns_topic" "receipt_alerts_slack" {
   tags = local.tags
 }
 
+# New topic for alerts that should wake someone up. The old Slack topic stays for the rest.
 resource "aws_sns_topic" "receipt_alerts_page" {
   name = "receipt-alerts-page"
   tags = local.tags
@@ -114,7 +122,8 @@ resource "aws_sns_topic_subscription" "receipt_alerts_page_pagerduty" {
   endpoint_auto_confirms = true
 }
 
-# Any message in the DLQ is a receipt stuck on "Processing" for a customer. Nothing reads this queue, so page.
+# Every message here is a customer receipt stuck on "Processing". In the incident 28 piled up
+# and nobody knew for 3 days, because nothing watched this queue. So we page on the first one.
 resource "aws_cloudwatch_metric_alarm" "receipt_processing_dlq_not_empty" {
   alarm_name          = "receipt-processing-dlq-not-empty"
   alarm_description   = "Receipts dead-lettered: customers see them stuck on Processing. Runbook: check OOMKilled pods, fix, then redrive the DLQ (messages expire 14 days after upload)."
@@ -136,7 +145,8 @@ resource "aws_cloudwatch_metric_alarm" "receipt_processing_dlq_not_empty" {
   tags          = local.tags
 }
 
-# Receipts normally wait seconds. An old message means workers are slow, crashing, or redelivering.
+# Receipts usually wait a few seconds. If one waits over 10 minutes, workers are slow or crashing.
+# During the incident the oldest message reached about 1000s.
 resource "aws_cloudwatch_metric_alarm" "receipt_processing_oldest_message_age" {
   alarm_name          = "receipt-processing-oldest-message-age"
   alarm_description   = "Oldest receipt waiting over 10 minutes: workers slow, crash-looping or redelivering."
@@ -166,6 +176,7 @@ resource "aws_cloudwatch_metric_alarm" "receipt_processing_backlog" {
   statistic           = "Maximum"
   period              = 300
   evaluation_periods  = 3
+  # Was 500, which never fired: the queue never had more than 13 waiting messages.
   threshold           = 100
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
@@ -194,6 +205,7 @@ resource "kubernetes_deployment" "receipt_worker" {
   spec {
     replicas = 4
 
+    # Same rollout settings as the live deployment: add one new pod before removing an old one.
     strategy {
       type = "RollingUpdate"
       rolling_update {
@@ -212,6 +224,7 @@ resource "kubernetes_deployment" "receipt_worker" {
       metadata {
         labels = {
           app                    = "receipt-worker"
+          # Loki, Grafana and our alerts filter on this label, so it must be here.
           deployment_environment = var.environment
         }
         annotations = {
@@ -222,6 +235,7 @@ resource "kubernetes_deployment" "receipt_worker" {
 
       spec {
         service_account_name             = "receipt-worker"
+        # Copied from the live deployment so Terraform matches what is running.
         termination_grace_period_seconds = 30
         node_selector = {
           "node.kubernetes.io/instance-type" = "m7g.2xlarge"
@@ -229,6 +243,7 @@ resource "kubernetes_deployment" "receipt_worker" {
 
         container {
           name  = "receipt-worker"
+          # The old account number (123456789012) was a placeholder. This is the real ECR account.
           image = "384920176451.dkr.ecr.me-central-1.amazonaws.com/receipt-worker:${var.image_tag}"
           args  = ["node", "worker/main.js"]
 
@@ -237,10 +252,12 @@ resource "kubernetes_deployment" "receipt_worker" {
             value = aws_sqs_queue.receipt_processing.url
           }
           env {
+            # The prod code reads SQS_QUEUE_URL. Keep QUEUE_URL above too, for the repo code.
             name  = "SQS_QUEUE_URL"
             value = aws_sqs_queue.receipt_processing.url
           }
           env {
+            # This was missing, so a Terraform deploy would have had no database.
             name = "DATABASE_URL"
             value_from {
               secret_key_ref {
@@ -250,10 +267,12 @@ resource "kubernetes_deployment" "receipt_worker" {
             }
           }
           env {
+            # Tells the worker how many processes to start, instead of guessing from the machine.
             name  = "WORKER_PROCESSES"
             value = tostring(var.worker_processes)
           }
           env {
+            # Same number as the queue timeout, so the worker asks SQS for more time before it runs out.
             name  = "VISIBILITY_TIMEOUT_SECONDS"
             value = tostring(local.visibility_timeout_seconds)
           }
@@ -276,6 +295,9 @@ resource "kubernetes_deployment" "receipt_worker" {
           }
 
           resources {
+            # Was 1Gi request / 2Gi limit, and pods were OOM-killed 92 times.
+            # Now 2 processes share 4Gi, about 2Gi each. Request = limit, so the node
+            # always has this memory set aside for the pod.
             requests = {
               cpu    = "2"
               memory = "4Gi"
@@ -286,6 +308,8 @@ resource "kubernetes_deployment" "receipt_worker" {
             }
           }
 
+          # Copied from the live deployment.
+          # Careful: worker/main.js has no /healthz yet. Check the image before applying.
           liveness_probe {
             http_get {
               path = "/healthz"

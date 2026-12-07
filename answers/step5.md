@@ -42,4 +42,5 @@ what could go wrong.
 - **Container command (`node worker/main.js` in Terraform, `node src/main.js` live):** this depends on the image layout, which I can't see. It must be confirmed against the fixed image before apply. If the image only has `src/`, the args must follow it.
 - **Retention:** 14 days on the DLQ is already the SQS maximum, and 4 days on the main queue is fine once messages are processed in minutes.
 - **`termination_grace_period_seconds = 30`:** a rollout can still kill a receipt mid-OCR. With idempotent saves and the 900 s timeout, it is retried once, safely. Graceful SIGTERM draining is a follow-up in the worker, not in infra.
+- **Moving OCR out of the worker:** this is the real long-term fix, but it changes the code and architecture, not just infra settings. With OCR in its own service, the matching pods could go back to small memory and a short timeout, and only the OCR pods would need 2Gi per process. The plan is in the postmortem (step 7, "Long-term fix").
 - **Autoscaling on queue depth (KEDA or HPA):** worth adding later. A fixed 4 replicas with the age alarm is simpler and enough for the current about 10 messages a minute peak.

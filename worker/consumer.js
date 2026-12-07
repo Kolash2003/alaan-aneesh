@@ -6,14 +6,15 @@ const { MatchConflict } = require('./store');
 
 const MATCHED = 'MATCHED';
 const NO_MATCH = 'NO_MATCH';
+// A receipt with one of these statuses is finished. We never match it again.
 const DONE = new Set([MATCHED, NO_MATCH]);
+// If another receipt keeps grabbing our transaction, give up after 3 tries and let SQS retry later.
 const SAVE_ATTEMPTS = 3;
 
 class Consumer {
   /**
-   * @param {object} [options]
-   * @param {number} [options.visibilityTimeout=300] seconds; must match the queue's VisibilityTimeout.
-   *   While a message is being handled its visibility is extended every third of this.
+   * visibilityTimeout is in seconds and should be the same as the queue's setting.
+   * We use it to keep the message hidden while we work on it (see keepInvisible).
    */
   constructor(store, queue, log, { visibilityTimeout = 300 } = {}) {
     this.store = store;
@@ -36,13 +37,17 @@ class Consumer {
       return null;
     }
     if (DONE.has(receipt.status)) {
-      // Redelivered after another attempt finished: matching again would pick a wrong transaction.
+      // SQS sent this message again, but the receipt is already done.
+      // In the incident, matching it a second time picked the next best (wrong) transaction.
+      // So we just delete the message and stop.
       this.log.info('receipt already processed', { ...fields, status: receipt.status });
       await this.queue.delete(message.receiptHandle);
       return null;
     }
 
+    // Moved below the checks above, so we only log this when we really start working.
     this.log.info('processing started', { ...fields, pages: body.pages || 1 });
+    // Keep telling SQS "still working" so it doesn't give this message to another worker.
     const stopHeartbeat = this.keepInvisible(message);
     let best;
     let candidates = 0;
@@ -67,7 +72,9 @@ class Consumer {
   }
 
   /**
-   * best is the saved match, null for NO_MATCH, or undefined if another attempt already saved a result.
+   * Finds the best transaction and saves it.
+   * Returns best = the saved match, null if nothing matched,
+   * or undefined if another worker already saved a result for this receipt.
    */
   async matchAndSave(receipt, message) {
     for (let attempt = 1; ; attempt++) {
@@ -83,12 +90,13 @@ class Consumer {
       } catch (err) {
         if (!(err instanceof MatchConflict)) throw err;
         if (err.reason === 'receipt') {
-          // Another attempt saved first; make sure the status reflects it (it may have died before setting it).
+          // Another worker saved a result first. It may have crashed before it updated
+          // the receipt status, so we copy the status from its saved row and stop.
           const [existing] = await this.store.getMatches(receipt.id);
           if (existing) await this.store.setReceiptStatus(receipt.id, existing.status);
           return { best: undefined, candidates: candidates.length };
         }
-        // Another receipt took this transaction between our read and our write: rank again.
+        // Another receipt grabbed this transaction just before us. Look again and pick the next one.
         this.log.warn('transaction taken concurrently, re-ranking', { receipt_id: receipt.id, txn_id: best.transactionId, attempt });
         if (attempt >= SAVE_ATTEMPTS) throw err;
         continue;
@@ -98,12 +106,20 @@ class Consumer {
     }
   }
 
-  /** No try/catch: a DB error must fail the message so SQS retries it, never turn into NO_MATCH. */
+  /**
+   * The old version caught DB errors here and returned an empty list. The receipt was then
+   * saved as "No match found" and never retried (28 receipts in the incident).
+   * Now the error goes up, the message is not deleted, and SQS tries again later.
+   */
   async loadCandidates(receipt) {
     return this.store.findCandidateTransactions(receipt.card_id, receipt.receipt_date);
   }
 
-  /** Extends the message's visibility while it is being handled, so SQS doesn't hand it to another worker. */
+  /**
+   * Slow receipts took longer than the queue's timeout, so SQS gave the same receipt to a
+   * second worker while the first was still busy. That caused the duplicate matches.
+   * Every third of the timeout we ask SQS for more time. Returns a function that stops it.
+   */
   keepInvisible(message) {
     if (!this.visibilityTimeout || typeof this.queue.changeVisibility !== 'function') return () => {};
     const timer = setInterval(() => {

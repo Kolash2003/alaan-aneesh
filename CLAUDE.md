@@ -136,6 +136,10 @@ Window: receipts uploaded 2026-12-01T00:00Z to 2026-12-04T23:59Z. Source: the `d
   - 28 false NO_MATCH / 16.
 - **Worst hit:** Wadi Foods 274, Noor Properties 66, Najm Travel 51.
 - **Detected** by customers 3d5h after the first wrong match.
+- **Long-term fix section (added 2026-12-07, after submit):**
+  - Stage 1 (P1): split OCR from matching via a separate matching queue.
+  - Stage 2 (P2): a separate OCR service, a queue for big receipts, and an `OCR_FAILED` status.
+  - step5.md "not changed" points to it.
 - **P0 actions:** roll back to revision 40 now; send support the per-customer list; deploy the fix + DB constraints; correct the data before 14 Dec; redrive the DLQ before about 15 Dec.
 
 ## Working theory (all proven in steps 2 and 3; kept for reference)
@@ -168,3 +172,9 @@ Window: receipts uploaded 2026-12-01T00:00Z to 2026-12-04T23:59Z. Source: the `d
   - steps 1-7 submitted 2026-12-07 12:05 (resubmit = ask first);
   - the 2-minute pitch;
   - optionally a per-customer affected-receipts CSV for support, and a dashboard JSON.
+- Review 2026-12-07 found gaps (none fixed yet):
+  - `worker/main.js` serves no `/healthz`, but TF runs it with a liveness probe on :9102. TF also uses `args`, where live uses `command`.
+  - Data fix order: dedupe the rows before adding the UNIQUE indexes. The 28 false NO_MATCH need their row deleted and their status reset, or the new guard skips them on re-enqueue.
+  - No Postgres migration or 23505→MatchConflict mapping in the repo.
+  - No SIGTERM drain, so every rollout causes redeliveries and Alert 1 pages.
+  - MIN_SCORE / src/main.js mismatch should be P1, not P2.

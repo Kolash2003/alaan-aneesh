@@ -30,7 +30,10 @@ function cpuCount() {
   return os.availableParallelism?.() ?? os.cpus().length;
 }
 
-/** Contents of the cgroup v2 CPU limit, e.g. "200000 100000" for limits.cpu: 2, or null outside a container. */
+/**
+ * Reads the container's CPU limit. For a limit of 2 CPUs the file says "200000 100000".
+ * Returns null when we're not in a container.
+ */
 function readCpuMax() {
   try {
     return fs.readFileSync('/sys/fs/cgroup/cpu.max', 'utf8');
@@ -40,9 +43,10 @@ function readCpuMax() {
 }
 
 /**
- * How many worker processes to fork. os.availableParallelism() reports the node's CPUs (8 on m7g.2xlarge),
- * not the container's limit, so 8 in-process OCR workers shared a 2-CPU, 2Gi pod and were OOM-killed.
- * WORKER_PROCESSES overrides; otherwise the cgroup CPU limit caps the host count.
+ * How many worker processes to start.
+ * The old code used the machine's CPU count (8), not the pod's limit (2). So each pod ran
+ * 8 OCR processes in 2Gi of memory and kept getting OOM-killed.
+ * Order: WORKER_PROCESSES if set, else the container CPU limit, else the machine's CPUs.
  */
 function workerCount({ env = process.env, cpuMax = readCpuMax() } = {}) {
   const configured = Number.parseInt(env.WORKER_PROCESSES, 10);
@@ -57,6 +61,7 @@ function sqsQueue() {
   // @aws-sdk/client-sqs and ./db are provided by the production image.
   const sqs = require('@aws-sdk/client-sqs');
   const client = new sqs.SQSClient({ region: process.env.AWS_REGION || 'me-central-1' });
+  // The live deployment sets SQS_QUEUE_URL, not QUEUE_URL, so accept both.
   return new SqsQueue(client, sqs, process.env.QUEUE_URL || process.env.SQS_QUEUE_URL);
 }
 
@@ -65,6 +70,7 @@ async function workerLoop(workerId) {
   const { PgStore } = require('./db');
   const store = new PgStore(process.env.DATABASE_URL);
   const queue = sqsQueue();
+  // Must be the same as the queue's visibility timeout (set in infra/main.tf).
   const consumer = new Consumer(store, queue, wlog, {
     visibilityTimeout: Number(process.env.VISIBILITY_TIMEOUT_SECONDS) || 300,
   });
