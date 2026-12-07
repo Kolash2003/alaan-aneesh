@@ -21,7 +21,7 @@ Hackathon kit (see README.md). `receipt-worker` matches uploaded receipts to car
 | 4. Code fix | Done: worker/consumer.js, store.js, main.js, tests/incident.test.js (12/12 pass; the 6 new tests fail on the old code) | No |
 | 5. Infra fix | Done: infra/main.tf + answers/step5.md (not terraform-validated: no terraform binary here) | No |
 | 6. Observability | Done, in `answers/step6_alerts.md` (no dashboard JSON) | No |
-| 7. Postmortem | Not started | No |
+| 7. Postmortem | Done, in `answers/step7_postmortem.md` | No |
 
 ## Step 1 findings (done)
 Window: receipts uploaded 2026-12-01T00:00Z to 2026-12-04T23:59Z. Source: the `data/*.csv` exports.
@@ -129,6 +129,15 @@ Window: receipts uploaded 2026-12-01T00:00Z to 2026-12-04T23:59Z. Source: the `d
   - NO_MATCH ratio: fires before the deploy.
   - processes > 2: the old version also ran 8.
 
+## Step 7 (done)
+- **Impact:** 513 receipts (3.0% of 17,143) across 33 customers:
+  - 460 wrong or duplicate / 28 customers;
+  - 25 stuck / 9;
+  - 28 false NO_MATCH / 16.
+- **Worst hit:** Wadi Foods 274, Noor Properties 66, Najm Travel 51.
+- **Detected** by customers 3d5h after the first wrong match.
+- **P0 actions:** roll back to revision 40 now; send support the per-customer list; deploy the fix + DB constraints; correct the data before 14 Dec; redrive the DLQ before about 15 Dec.
+
 ## Working theory (all proven in steps 2 and 3; kept for reference)
 1. **OOM kills:** the deploy runs OCR in-process. `workerCount()` (`worker/main.js:33`) uses the host CPU count (8 on m7g.2xlarge), not the 2-CPU limit, so about 8 OCR processes share 2Gi. `k8s/kubectl_events.json` has 92 OOMKilled and 23 BackOff events.
 2. **Wrong or duplicate matches:**
@@ -155,5 +164,7 @@ Window: receipts uploaded 2026-12-01T00:00Z to 2026-12-04T23:59Z. Source: the `d
    The only alarm is on backlog and goes to Slack. Nothing pages, no DLQ alarm, no oldest-message-age alarm.
 
 ## Next
-- Step 7: postmortem (answers/step7_postmortem.md). Use the numbers from steps 1-6.
-  - Timeline: deploy 08:59:58Z; first OOM 09:05:22Z; first bad match 09:19:23Z; first DLQ 23:05Z; customer email 4 Dec 12:42Z; incident 14:20Z.
+- All steps written. Remaining:
+  - submit steps 1-7 (ask first);
+  - the 2-minute pitch;
+  - optionally a per-customer affected-receipts CSV for support, and a dashboard JSON.
