@@ -1,0 +1,70 @@
+# kubectl -n receipts get deployment receipt-worker -o yaml (trimmed), 2026-12-05
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: receipt-worker
+  namespace: receipts
+  annotations:
+    deployment.kubernetes.io/revision: "41"
+    kubernetes.io/change-cause: "2026.12.01-ocr-v2: run OCR in-process (replaces the vendor OCR API)"
+  labels:
+    app: receipt-worker
+    team: expenses
+spec:
+  replicas: 3
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      app: receipt-worker
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: receipt-worker
+        deployment_environment: prod
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9102"
+    spec:
+      serviceAccountName: receipt-worker
+      terminationGracePeriodSeconds: 30
+      nodeSelector:
+        node.kubernetes.io/instance-type: m7g.2xlarge
+      containers:
+        - name: receipt-worker
+          image: 384920176451.dkr.ecr.me-central-1.amazonaws.com/receipt-worker:2026.12.01-ocr-v2
+          command: ["node", "src/main.js"]
+          env:
+            - name: SQS_QUEUE_URL
+              value: https://sqs.me-central-1.amazonaws.com/384920176451/receipt-processing
+            - name: AWS_REGION
+              value: me-central-1
+            - name: LOG_LEVEL
+              value: INFO
+            - name: DEPLOYMENT_ENVIRONMENT
+              value: prod
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: receipt-worker-db
+                  key: url
+          ports:
+            - name: metrics
+              containerPort: 9102
+          resources:
+            requests:
+              cpu: "1"
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9102
+            periodSeconds: 30
+            failureThreshold: 3

@@ -1,0 +1,53 @@
+$ kubectl describe node ip-10-42-21-140.me-central-1.compute.internal   (trimmed, 2026-12-05)
+Name:               ip-10-42-21-140.me-central-1.compute.internal
+Roles:              <none>
+Labels:             beta.kubernetes.io/arch=arm64
+                    kubernetes.io/arch=arm64
+                    kubernetes.io/os=linux
+                    node.kubernetes.io/instance-type=m7g.2xlarge
+                    topology.kubernetes.io/region=me-central-1
+                    topology.kubernetes.io/zone=me-central-1b
+                    eks.amazonaws.com/nodegroup=workers-arm-2xl
+Taints:             <none>
+Unschedulable:      false
+Conditions:
+  Type             Status  Reason                       Message
+  ----             ------  ------                       -------
+  MemoryPressure   False   KubeletHasSufficientMemory   kubelet has sufficient memory available
+  DiskPressure     False   KubeletHasNoDiskPressure     kubelet has no disk pressure
+  PIDPressure      False   KubeletHasSufficientPID      kubelet has sufficient PID available
+  Ready            True    KubeletReady                 kubelet is posting ready status
+Capacity:
+  cpu:                8
+  ephemeral-storage:  83873772Ki
+  memory:             32386616Ki
+  pods:               58
+Allocatable:
+  cpu:                7910m
+  ephemeral-storage:  76224326324
+  memory:             31369784Ki
+  pods:               58
+System Info:
+  Kernel Version:             6.1.112-124.190.amzn2023.aarch64
+  OS Image:                   Amazon Linux 2023.6.20241121
+  Operating System:           linux
+  Architecture:               arm64
+  Container Runtime Version:  containerd://1.7.23
+  Kubelet Version:            v1.30.6-eks-94953ac
+Non-terminated Pods:          (9 in total)
+  Namespace                   Name                                     CPU Requests  CPU Limits  Memory Requests  Memory Limits  Age
+  ---------                   ----                                     ------------  ----------  ---------------  -------------  ---
+  receipts                    receipt-worker-7d9f4b6c8-z9j63           1 (12%)       2 (25%)    1Gi (3%)        2Gi (6%)        3d15h
+  kube-system                 aws-node-8x2kq                           25m (0%)      0 (0%)      0 (0%)           0 (0%)          41d
+  kube-system                 kube-proxy-tq7zd                         100m (1%)     0 (0%)      0 (0%)           0 (0%)          41d
+  kube-system                 ebs-csi-node-4hm2c                       30m (0%)      0 (0%)      120Mi (0%)       768Mi (2%)      41d
+  monitoring                  node-exporter-b7r2w                      50m (0%)      250m (3%)   64Mi (0%)        180Mi (0%)      41d
+  monitoring                  promtail-7xk4n                           100m (1%)     500m (6%)   128Mi (0%)       512Mi (1%)      41d
+  expenses                    expense-api-5b9c7d6f8-2vjqw              500m (6%)     1 (12%)     512Mi (1%)       1Gi (3%)        6d
+  cards                       card-events-6f8d9c7b5-k3x9z              250m (3%)     1 (12%)     256Mi (0%)       512Mi (1%)      12d
+Allocated resources:
+  Resource           Requests      Limits
+  --------           --------      ------
+  cpu                2055m (25%)   4750m (60%)
+  memory             2104Mi (6%)   5084Mi (16%)
+Events:              <none>

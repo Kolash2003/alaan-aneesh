@@ -1,0 +1,41 @@
+{
+  "_note": "aws sqs get-queue-attributes --attribute-names All, for each queue, taken 2026-12-05T00:30Z",
+  "Queues": [
+    {
+      "QueueUrl": "https://sqs.me-central-1.amazonaws.com/384920176451/receipt-processing",
+      "Attributes": {
+        "QueueArn": "arn:aws:sqs:me-central-1:384920176451:receipt-processing",
+        "ApproximateNumberOfMessages": "0",
+        "ApproximateNumberOfMessagesNotVisible": "0",
+        "ApproximateNumberOfMessagesDelayed": "0",
+        "CreatedTimestamp": "1678797421",
+        "LastModifiedTimestamp": "1679310255",
+        "VisibilityTimeout": "300",
+        "MaximumMessageSize": "262144",
+        "MessageRetentionPeriod": "345600",
+        "DelaySeconds": "0",
+        "ReceiveMessageWaitTimeSeconds": "20",
+        "RedrivePolicy": "{\"deadLetterTargetArn\":\"arn:aws:sqs:me-central-1:384920176451:receipt-processing-dlq\",\"maxReceiveCount\":3}",
+        "SqsManagedSseEnabled": "true"
+      }
+    },
+    {
+      "QueueUrl": "https://sqs.me-central-1.amazonaws.com/384920176451/receipt-processing-dlq",
+      "Attributes": {
+        "QueueArn": "arn:aws:sqs:me-central-1:384920176451:receipt-processing-dlq",
+        "ApproximateNumberOfMessages": "28",
+        "ApproximateNumberOfMessagesNotVisible": "0",
+        "ApproximateNumberOfMessagesDelayed": "0",
+        "CreatedTimestamp": "1678797421",
+        "LastModifiedTimestamp": "1678797421",
+        "VisibilityTimeout": "30",
+        "MaximumMessageSize": "262144",
+        "MessageRetentionPeriod": "1209600",
+        "DelaySeconds": "0",
+        "ReceiveMessageWaitTimeSeconds": "0",
+        "RedriveAllowPolicy": "{\"redrivePermission\":\"allowAll\"}",
+        "SqsManagedSseEnabled": "true"
+      }
+    }
+  ]
+}
