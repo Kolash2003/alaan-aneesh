@@ -1,0 +1,89 @@
+# Receipts incident: progress log
+
+Hackathon kit (see README.md). `receipt-worker` matches uploaded receipts to card transactions. It broke after the `2026.12.01-ocr-v2` deploy. Update this file after every step.
+
+## Rules
+- `TOKEN` and `SERVER` are secrets. They are in `.gitignore`, never commit them (the GitHub repo is public).
+- Ask the user before running `python submit.py N`: it sends answers to the event server.
+- Keep the exported names in `worker/` (`Consumer`, `workerCount`, ...): the graders call them.
+- Mistakes carry forward: step 1 numbers feed the postmortem.
+- Scratch scripts: `/tmp/claude-1000/s/045170645610/scratchpad/` (`step1.py` reproduces the step 1 numbers; `lq.sh '<logql>' [limit] [start] [end]` queries Loki via the Grafana proxy `http://43.205.170.133:3000/api/datasources/proxy/uid/loki/...`; `show.py` prints the results).
+- Loki labels: `service_name`, `deployment_environment` (prod/uat), `namespace` (receipts/receipts-uat), `pod`, `level`. Always filter `deployment_environment="prod"`.
+
+## Status
+
+| Step | Status | Submitted |
+|------|--------|-----------|
+| 1. Triage | Done, in `answers/step1.md` | No |
+| 2. Wrong matches | Done, in `answers/step2.md` | No |
+| 3. Vanished receipts | Not started | No |
+| 4. Code fix | Not started | No |
+| 5. Infra fix | Not started | No |
+| 6. Observability | Not started | No |
+| 7. Postmortem | Not started | No |
+
+## Step 1 findings (done)
+Window: receipts uploaded 2026-12-01T00:00Z to 2026-12-04T23:59Z. Source: the `data/*.csv` exports.
+
+- **460 wrong or duplicate matches**
+  - 227 receipts have more than 1 row in `receipt_matches.csv`.
+  - 459 have a match row whose transaction doesn't fit: amount, currency, company, or date more than 3 days apart.
+  - 226 are in both groups, giving 460.
+  - Every one of the 460 has a fitting transaction for the same company.
+- **25 never processed:** status PROCESSING with no match row. The DLQ holds 28 messages (`aws/sqs_queue_attributes.json`).
+- **31 customers affected:** 28 with wrong or duplicate matches, 9 with stuck receipts.
+- **Started 2026-12-01T09:19:23Z** with `rcp_asymd15r9zgd`. The ocr-v2 rollout began at 08:59:58Z (`k8s/kubectl_events.json`).
+- **Baseline:** 28 to 30 Nov have 0 bad matches. Bad matches by day from 1 Dec: 38, 101, 127, 193 (getting worse).
+- **Duplicates:** one correct match row plus a worse one saved seconds later, so the same message was processed twice.
+- **No transaction is shared by 2 receipts.**
+- **Open question:** bad matches score 0.52 to 0.67, some below `MIN_SCORE` 0.6. The kit code would never save those, so prod may run different code (the live command is `src/main.js`, not `worker/main.js`).
+- **Not checked:** "prod only" against Loki `deployment_environment="prod"`. The CSVs have no environment column.
+
+## Step 2 findings (done, proven with Loki)
+- **Every pod runs 8 processes:** all ocr-v2 pods log `processes=8 cpus=8` and restart often (OOM).
+- **Processing got slower:** `match saved` duration_ms p50/p95/p99 went from 13s/–/24s before the deploy to 67s/212s/329s after. 217 saves took over 300s, longer than the queue's visibility timeout.
+- **Redeliveries started with the deploy:** attempt=1: 17126, attempt=2: 570, attempt=3: 103. Before the deploy there were none with attempt 2 or more.
+- **Cause 1, duplicates (227 receipts):**
+  - The message comes back after 300s while attempt 1 is still running.
+  - Attempt 1 saves the right match. Attempt 2 then sees that transaction as taken and saves the next best, which is wrong.
+  - `receipts.matched_transaction_id` = the last write, so the app shows the wrong one.
+  - Example: `rcp_0fssv9vwb69v`. Attempt 1 on 14fsk saved txn_388d26e1fd5c (0.92, 342s). Attempt 2 started on z9j63 300s after attempt 1 and saved txn_93504c26fafd (0.52).
+- **Cause 2, cascade (233 receipts):**
+  - A duplicate's wrong match takes another receipt's transaction. That receipt then picks a wrong one, and so on.
+  - For all 233, the correct transaction is held by another receipt; 234 of the 258 holding rows are themselves wrong.
+  - Example: rcp_g36f8m96d66q took txn_4d4f5c4c19c3, which belongs to rcp_h0c2h64tc7kh.
+  - This is why the daily count grows: 38, 101, 127, 193.
+- **Ruled out:**
+  - OCR misreads: the stored OCR values fit a real transaction for all 460.
+  - The matcher logic: 0 bad matches before the deploy.
+  - Shared transactions: no transaction is matched to 2 receipts.
+- **Open:** prod saves scores of 0.52 to 0.59, below the repo's `MIN_SCORE=0.6`. Prod runs `src/main.js`, so the code may differ.
+- **Logs to use in step 3:** 27 `unexpected error on idle client` errors (a Postgres pool error, likely the false NO_MATCH via `loadCandidates` swallowing the error) and 449 `ocr low confidence` warnings.
+
+## Working theory (items 1 and 2 proven in step 2; 3 and 4 still to prove)
+1. **OOM kills:** the deploy runs OCR in-process. `workerCount()` (`worker/main.js:33`) uses the host CPU count (8 on m7g.2xlarge), not the 2-CPU limit, so about 8 OCR processes share 2Gi. `k8s/kubectl_events.json` has 92 OOMKilled and 23 BackOff events.
+2. **Wrong or duplicate matches:**
+   - Slow OCR or a killed process takes longer than the 300s visibility timeout, so SQS redelivers the message and two processes handle the same receipt.
+   - `saveMatch` (`worker/store.js:81`) always inserts, never upserts.
+   - The taken check (`consumer.js:32`) and the save (`consumer.js:42`) aren't atomic.
+   - No guard against an already-MATCHED receipt.
+   - No visibility extension during processing.
+3. **Stuck receipts:** a message killed 3 times goes to the DLQ (`maxReceiveCount=3`). Nothing alerts on the DLQ. Stuck receipts tend to have many pages (7 to 24).
+4. **False NO_MATCH:**
+   - `loadCandidates` (`consumer.js:58`) swallows DB errors and returns `[]`.
+   - The currency check (`matcher.js:46`) may hurt USD receipts.
+   - Not yet verified.
+5. **Infra drift (`infra/main.tf` vs `k8s/deployment.yaml`):**
+
+   | Setting | Terraform | Live |
+   |---|---|---|
+   | Namespace | `expenses` | `receipts` |
+   | Replicas | 4 | 3 |
+   | Queue URL env var | `QUEUE_URL` | `SQS_QUEUE_URL` |
+   | Start command | `worker/main.js` | `src/main.js` |
+   | DLQ redrive permission | `byQueue` | `allowAll` |
+
+   The only alarm is on backlog and goes to Slack. Nothing pages, no DLQ alarm, no oldest-message-age alarm.
+
+## Next
+- Step 3: tie the DLQ messages to the PROCESSING receipts.
