@@ -7,7 +7,8 @@ const assert = require('node:assert');
 
 const { makeEnv, body } = require('./helpers');
 const { Consumer } = require('../worker/consumer');
-const { workerCount } = require('../worker/main');
+const { workerCount, startHealthServer } = require('../worker/main');
+const { MatchConflict, toMatchConflict } = require('../worker/store');
 
 async function redeliver(queue, clock) {
   clock.advance(301); // visibility timeout passes while attempt 1 is still busy
@@ -80,4 +81,45 @@ test('workerCount follows the container CPU limit, not the host', () => {
   assert.strictEqual(workerCount({ env: {}, cpuMax: '200000 100000' }), 2); // k8s limits.cpu: "2"
   assert.strictEqual(workerCount({ env: {}, cpuMax: '50000 100000' }), 1);
   assert.strictEqual(workerCount({ env: { WORKER_PROCESSES: '3' }, cpuMax: '200000 100000' }), 3);
+});
+
+test('on shutdown, the receipt being processed goes straight back to the queue', async () => {
+  const { store, queue } = await makeEnv();
+  let finish;
+  const real = store.findCandidateTransactions.bind(store);
+  store.findCandidateTransactions = async (...args) => {
+    await new Promise((resolve) => { finish = resolve; });
+    return real(...args);
+  };
+  queue.send(body('rcp_001'));
+  const [message] = await queue.receive();
+  const consumer = new Consumer(store, queue);
+  const running = consumer.handle(message);
+  while (!finish) await new Promise((resolve) => setImmediate(resolve));
+  assert.strictEqual(queue.visible(), 0);
+  await consumer.release();
+  assert.strictEqual(queue.visible(), 1, 'another worker can pick it up now, not in 15 minutes');
+  finish();
+  await running;
+});
+
+test('a Postgres unique-index error becomes a MatchConflict', () => {
+  const pgError = (constraint) => Object.assign(new Error('duplicate key'), { code: '23505', constraint });
+  assert.strictEqual(toMatchConflict(pgError('receipt_matches_receipt_id_key')).reason, 'receipt');
+  assert.strictEqual(toMatchConflict(pgError('receipt_matches_transaction_id_key')).reason, 'transaction');
+  assert.ok(toMatchConflict(pgError('receipt_matches_transaction_id_key')) instanceof MatchConflict);
+  const other = new Error('connection lost');
+  assert.strictEqual(toMatchConflict(other), other, 'other errors pass through and are retried');
+});
+
+test('the liveness probe path /healthz is served', async () => {
+  const server = startHealthServer(0);
+  await new Promise((resolve) => server.once('listening', resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  try {
+    assert.notStrictEqual((await fetch(url + '/healthz')).status, 404);
+    assert.strictEqual((await fetch(url + '/other')).status, 404);
+  } finally {
+    server.close();
+  }
 });

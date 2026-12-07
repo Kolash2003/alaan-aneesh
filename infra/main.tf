@@ -169,13 +169,13 @@ resource "aws_cloudwatch_metric_alarm" "receipt_processing_oldest_message_age" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "receipt_processing_backlog" {
-  alarm_name          = "receipt-processing-backlog"
-  alarm_description   = "receipt-processing has a backlog"
-  namespace           = "AWS/SQS"
-  metric_name         = "ApproximateNumberOfMessagesVisible"
-  statistic           = "Maximum"
-  period              = 300
-  evaluation_periods  = 3
+  alarm_name         = "receipt-processing-backlog"
+  alarm_description  = "receipt-processing has a backlog"
+  namespace          = "AWS/SQS"
+  metric_name        = "ApproximateNumberOfMessagesVisible"
+  statistic          = "Maximum"
+  period             = 300
+  evaluation_periods = 3
   # Was 500, which never fired: the queue never had more than 13 waiting messages.
   threshold           = 100
   comparison_operator = "GreaterThanThreshold"
@@ -223,7 +223,7 @@ resource "kubernetes_deployment" "receipt_worker" {
     template {
       metadata {
         labels = {
-          app                    = "receipt-worker"
+          app = "receipt-worker"
           # Loki, Grafana and our alerts filter on this label, so it must be here.
           deployment_environment = var.environment
         }
@@ -234,18 +234,21 @@ resource "kubernetes_deployment" "receipt_worker" {
       }
 
       spec {
-        service_account_name             = "receipt-worker"
-        # Copied from the live deployment so Terraform matches what is running.
-        termination_grace_period_seconds = 30
+        service_account_name = "receipt-worker"
+        # Was 30. On a deploy the worker now finishes the receipt it is on (up to 100s, see
+        # SHUTDOWN_TIMEOUT_MS in worker/main.js) before exiting, so it needs a bit more time.
+        termination_grace_period_seconds = 120
         node_selector = {
           "node.kubernetes.io/instance-type" = "m7g.2xlarge"
         }
 
         container {
-          name  = "receipt-worker"
+          name = "receipt-worker"
           # The old account number (123456789012) was a placeholder. This is the real ECR account.
           image = "384920176451.dkr.ecr.me-central-1.amazonaws.com/receipt-worker:${var.image_tag}"
-          args  = ["node", "worker/main.js"]
+          # "command" like live: "args" would be passed to the image's entrypoint.
+          # Check the image has worker/main.js before applying (live runs src/main.js).
+          command = ["node", "worker/main.js"]
 
           env {
             name  = "QUEUE_URL"
@@ -308,8 +311,7 @@ resource "kubernetes_deployment" "receipt_worker" {
             }
           }
 
-          # Copied from the live deployment.
-          # Careful: worker/main.js has no /healthz yet. Check the image before applying.
+          # Copied from the live deployment. worker/main.js now answers /healthz on 9102.
           liveness_probe {
             http_get {
               path = "/healthz"

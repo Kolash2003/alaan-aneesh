@@ -24,8 +24,18 @@ class MatchConflict extends StoreError {
   constructor(message, reason) {
     super(message);
     this.name = 'MatchConflict';
-    this.reason = reason; // 'receipt' | 'transaction'
+    this.reason = reason;
   }
+}
+
+// For the Postgres saveMatch (prod worker/db.js): map a unique violation (23505) on the indexes from
+// db/migrations/20261207_receipt_matches_unique.sql to MatchConflict. Otherwise it retries into the DLQ.
+function toMatchConflict(err) {
+  if (err && err.code === '23505') {
+    if (err.constraint === 'receipt_matches_receipt_id_key') return new MatchConflict(err.message, 'receipt');
+    if (err.constraint === 'receipt_matches_transaction_id_key') return new MatchConflict(err.message, 'transaction');
+  }
+  return err;
 }
 
 const roundTrip = () => new Promise((resolve) => setImmediate(resolve));
@@ -91,13 +101,8 @@ class Store {
     return out;
   }
 
-  /**
-   * Before, this always added a new row, so one receipt could end up with two matches.
-   * Now it only saves if the receipt has no result yet and the transaction is free.
-   * The check and the save happen together, so two workers can't both win.
-   * In Postgres this needs two unique indexes: one on receipt_id, and one on
-   * transaction_id for MATCHED rows. A unique violation should become a MatchConflict.
-   */
+  // Check and insert in one step: one result per receipt, one receipt per MATCHED transaction.
+  // Postgres enforces the same with unique indexes (see toMatchConflict).
   async saveMatch(receiptId, transactionId, status, { score = null, messageId = null, now = new Date() } = {}) {
     await roundTrip();
     const rows = this.tables.receipt_matches;
@@ -121,4 +126,4 @@ class Store {
   }
 }
 
-module.exports = { Store, StoreError, MatchConflict };
+module.exports = { Store, StoreError, MatchConflict, toMatchConflict };

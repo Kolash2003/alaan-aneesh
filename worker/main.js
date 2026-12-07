@@ -9,6 +9,7 @@
 
 const cluster = require('node:cluster');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 
 const { getLogger } = require('./log');
@@ -42,12 +43,8 @@ function readCpuMax() {
   }
 }
 
-/**
- * How many worker processes to start.
- * The old code used the machine's CPU count (8), not the pod's limit (2). So each pod ran
- * 8 OCR processes in 2Gi of memory and kept getting OOM-killed.
- * Order: WORKER_PROCESSES if set, else the container CPU limit, else the machine's CPUs.
- */
+// WORKER_PROCESSES > container CPU limit > host CPUs.
+// The old code used host CPUs (8) instead of the pod limit (2): 8 OCR processes in 2Gi, OOM-killed.
 function workerCount({ env = process.env, cpuMax = readCpuMax() } = {}) {
   const configured = Number.parseInt(env.WORKER_PROCESSES, 10);
   if (configured > 0) return configured;
@@ -65,6 +62,24 @@ function sqsQueue() {
   return new SqsQueue(client, sqs, process.env.QUEUE_URL || process.env.SQS_QUEUE_URL);
 }
 
+// Kubernetes waits terminationGracePeriodSeconds (120 in infra/main.tf) before killing the pod.
+// We give the current receipt this long to finish, then hand it back to the queue and exit.
+const SHUTDOWN_TIMEOUT_MS = 100 * 1000;
+
+// The deployment's liveness probe hits /healthz on 9102. Without it every pod restarts after ~90s.
+function startHealthServer(port = Number(process.env.METRICS_PORT) || 9102) {
+  const server = http.createServer((req, res) => {
+    const alive = Object.keys(cluster.workers || {}).length > 0;
+    if (req.url === '/healthz') {
+      res.writeHead(alive ? 200 : 503).end(alive ? 'ok' : 'no workers');
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  server.listen(port);
+  return server;
+}
+
 async function workerLoop(workerId) {
   const wlog = log.child({ proc: workerId });
   const { PgStore } = require('./db');
@@ -75,7 +90,20 @@ async function workerLoop(workerId) {
     visibilityTimeout: Number(process.env.VISIBILITY_TIMEOUT_SECONDS) || 300,
   });
   wlog.info('connected to queue', { queue_url: process.env.QUEUE_URL || process.env.SQS_QUEUE_URL });
-  for (;;) {
+
+  // SIGTERM: stop receiving, finish the current receipt, or release it at the deadline.
+  // Otherwise every deploy turns in-flight receipts into 15-minute-late redeliveries.
+  let stopping = false;
+  process.on('SIGTERM', () => {
+    stopping = true;
+    wlog.info('shutting down', {});
+    setTimeout(async () => {
+      await consumer.release();
+      process.exit(0);
+    }, SHUTDOWN_TIMEOUT_MS).unref();
+  });
+
+  while (!stopping) {
     for (const message of await queue.receive(1)) {
       try {
         await consumer.handle(message);
@@ -84,6 +112,7 @@ async function workerLoop(workerId) {
       }
     }
   }
+  process.exit(0);
 }
 
 function run() {
@@ -91,9 +120,19 @@ function run() {
     const processes = workerCount();
     log.info('worker starting', { version: version(), processes, cpus: cpuCount() });
     for (let i = 0; i < processes; i++) cluster.fork({ WORKER_ID: String(i) });
+    startHealthServer();
+
+    // Kubernetes only signals this (main) process, so pass SIGTERM on to the workers
+    // and don't start new ones while we are shutting down.
+    let stopping = false;
+    process.on('SIGTERM', () => {
+      stopping = true;
+      for (const w of Object.values(cluster.workers)) w.process.kill('SIGTERM');
+    });
     cluster.on('exit', (worker, code, signal) => {
       log.warn('worker exited', { pid: worker.process.pid, code, signal });
-      cluster.fork({ WORKER_ID: 'respawn' });
+      if (!stopping) cluster.fork({ WORKER_ID: 'respawn' });
+      else if (Object.keys(cluster.workers).length === 0) process.exit(0);
     });
   } else {
     workerLoop(process.env.WORKER_ID).catch((err) => {
@@ -186,4 +225,4 @@ function main(argv = process.argv.slice(2)) {
 
 if (require.main === module) main();
 
-module.exports = { workerCount, runDemo, main };
+module.exports = { workerCount, runDemo, main, startHealthServer };

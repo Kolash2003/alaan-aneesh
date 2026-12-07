@@ -1,0 +1,39 @@
+# Alert 3 from answers/step6_alerts.md, as a Prometheus rule file. Backtested on 28 Nov - 5 Dec:
+# silent before the deploy, first fires 1 Dec 09:10Z.
+groups:
+  - name: receipt-worker
+    rules:
+      # Every OOM kill drops all receipts in flight on that pod: they come back as duplicates or end in the DLQ.
+      - alert: ReceiptWorkerContainerRestarting
+        expr: sum by (pod) (increase(kube_pod_container_status_restarts_total{deployment_environment="prod", container="receipt-worker"}[15m])) > 0
+        for: 10m
+        labels:
+          severity: page
+          team: expenses
+        annotations:
+          summary: "receipt-worker pod {{ $labels.pod }} keeps restarting"
+          runbook: "kubectl -n receipts describe pod {{ $labels.pod }} (OOMKilled?). Roll back a recent deploy, or lower WORKER_PROCESSES / raise memory in infra/main.tf."
+
+      # Early warning before the OOM kill. The cluster doesn't export the memory limit, so 4Gi is written here.
+      # If you change the limit in infra/main.tf, change it here too.
+      - alert: ReceiptWorkerMemoryNearLimit
+        expr: max by (pod) (container_memory_working_set_bytes{deployment_environment="prod", container="receipt-worker"}) / (4 * 1024 * 1024 * 1024) > 0.9
+        for: 5m
+        labels:
+          severity: slack
+          team: expenses
+        annotations:
+          summary: "receipt-worker pod {{ $labels.pod }} is above 90% of its 4Gi memory limit"
+
+      # Companion to Alert 1: receipts slower than 600s get close to the 900s queue timeout.
+      - alert: ReceiptProcessingSlow
+        expr: |
+          (sum(rate(receipt_processing_duration_seconds_count{deployment_environment="prod"}[15m]))
+            - sum(rate(receipt_processing_duration_seconds_bucket{deployment_environment="prod", le="600.0"}[15m])))
+          / sum(rate(receipt_processing_duration_seconds_count{deployment_environment="prod"}[15m])) > 0.01
+        for: 10m
+        labels:
+          severity: slack
+          team: expenses
+        annotations:
+          summary: "Over 1% of receipts take longer than 10 minutes"

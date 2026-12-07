@@ -172,9 +172,13 @@ Window: receipts uploaded 2026-12-01T00:00Z to 2026-12-04T23:59Z. Source: the `d
   - steps 1-7 submitted 2026-12-07 12:05 (resubmit = ask first);
   - the 2-minute pitch;
   - optionally a per-customer affected-receipts CSV for support, and a dashboard JSON.
-- Review 2026-12-07 found gaps (none fixed yet):
-  - `worker/main.js` serves no `/healthz`, but TF runs it with a liveness probe on :9102. TF also uses `args`, where live uses `command`.
-  - Data fix order: dedupe the rows before adding the UNIQUE indexes. The 28 false NO_MATCH need their row deleted and their status reset, or the new guard skips them on re-enqueue.
-  - No Postgres migration or 23505→MatchConflict mapping in the repo.
-  - No SIGTERM drain, so every rollout causes redeliveries and Alert 1 pages.
-  - MIN_SCORE / src/main.js mismatch should be P1, not P2.
+- Review 2026-12-07 gaps, implemented the same day (not committed or resubmitted yet):
+  - `worker/main.js`: `/healthz` on 9102, and SIGTERM handling. It finishes the current receipt, or calls `consumer.release()` after 100s. TF grace period 30 → 120, `args` → `command`.
+  - `store.toMatchConflict` maps 23505 + index name to MatchConflict. The prod `db.js` must call it.
+  - `db/migrations/20261207_receipt_matches_unique.sql`. Prod `receipt_matches` has no status column and NO_MATCH has no row, so plain unique indexes.
+  - `ops/data_fix_plan.py` (read-only) writes `ops/data_fix_plan.csv` + `ops/data_fix.sql` (ROLLBACK by default). It reproduces 513/33. Rematch resets to PROCESSING.
+  - `observability/` rules + dashboard; `.github/workflows/checks.yml`. Terraform 1.9.8 validate passes.
+  - 15/15 tests pass.
+  - Not doable here: OCR split (no OCR code in the kit), FAILED status (needs app/UI), MIN_SCORE (needs prod image), real drift check (needs creds), running the fix/redrive (prod).
+  - Comment pass 2026-12-07: removed the `CRITICALITY:` tags (FIXES.md holds the levels) and diff narration; long why-comments cut to 1-2 lines. 15/15 tests pass.
+  - Answers trimmed 2026-12-07 (337 → 251 lines, template headings and keys kept). Dashboard moved to `dashboards/receipt-worker-dashboard.json`, so `submit.py 6` picks it up. Steps 1-7 need resubmitting (ask first).

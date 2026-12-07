@@ -6,21 +6,20 @@ const { MatchConflict } = require('./store');
 
 const MATCHED = 'MATCHED';
 const NO_MATCH = 'NO_MATCH';
-// A receipt with one of these statuses is finished. We never match it again.
+// Finished statuses: never match these again.
 const DONE = new Set([MATCHED, NO_MATCH]);
 // If another receipt keeps grabbing our transaction, give up after 3 tries and let SQS retry later.
 const SAVE_ATTEMPTS = 3;
 
 class Consumer {
-  /**
-   * visibilityTimeout is in seconds and should be the same as the queue's setting.
-   * We use it to keep the message hidden while we work on it (see keepInvisible).
-   */
+  // visibilityTimeout: seconds, must equal the queue's setting (see keepInvisible).
   constructor(store, queue, log, { visibilityTimeout = 300 } = {}) {
     this.store = store;
     this.queue = queue;
     this.log = log || getLogger('receipt-worker');
     this.visibilityTimeout = visibilityTimeout;
+    // The message we are working on right now, so release() can hand it back on shutdown.
+    this.inFlight = null;
   }
 
   async handle(message) {
@@ -37,24 +36,23 @@ class Consumer {
       return null;
     }
     if (DONE.has(receipt.status)) {
-      // SQS sent this message again, but the receipt is already done.
-      // In the incident, matching it a second time picked the next best (wrong) transaction.
-      // So we just delete the message and stop.
+      // Redelivery of a finished receipt. Re-matching it is what saved the wrong matches. Just ack.
       this.log.info('receipt already processed', { ...fields, status: receipt.status });
       await this.queue.delete(message.receiptHandle);
       return null;
     }
 
-    // Moved below the checks above, so we only log this when we really start working.
     this.log.info('processing started', { ...fields, pages: body.pages || 1 });
     // Keep telling SQS "still working" so it doesn't give this message to another worker.
     const stopHeartbeat = this.keepInvisible(message);
+    this.inFlight = { message, stopHeartbeat };
     let best;
     let candidates = 0;
     try {
       ({ best, candidates } = await this.matchAndSave(receipt, message));
     } finally {
       stopHeartbeat();
+      this.inFlight = null;
     }
 
     if (best === undefined) {
@@ -106,20 +104,27 @@ class Consumer {
     }
   }
 
-  /**
-   * The old version caught DB errors here and returned an empty list. The receipt was then
-   * saved as "No match found" and never retried (28 receipts in the incident).
-   * Now the error goes up, the message is not deleted, and SQS tries again later.
-   */
+  // Don't catch DB errors: returning [] saved 28 false NO_MATCHes. Throw so SQS retries.
   async loadCandidates(receipt) {
     return this.store.findCandidateTransactions(receipt.card_id, receipt.receipt_date);
   }
 
-  /**
-   * Slow receipts took longer than the queue's timeout, so SQS gave the same receipt to a
-   * second worker while the first was still busy. That caused the duplicate matches.
-   * Every third of the timeout we ask SQS for more time. Returns a function that stops it.
-   */
+  // On shutdown: make the in-flight message visible now instead of after the 15 min timeout.
+  // Safe because saveMatch is idempotent.
+  async release() {
+    if (!this.inFlight) return;
+    const { message, stopHeartbeat } = this.inFlight;
+    stopHeartbeat();
+    try {
+      await this.queue.changeVisibility(message.receiptHandle, 0);
+      this.log.info('message released on shutdown', { receipt_id: JSON.parse(message.body).receipt_id, message_id: message.messageId });
+    } catch (err) {
+      this.log.warn('could not release message', { message_id: message.messageId, error: err.message });
+    }
+  }
+
+  // Heartbeat: extend visibility every timeout/3 so a slow receipt isn't redelivered (the duplicates).
+  // Returns a stop function.
   keepInvisible(message) {
     if (!this.visibilityTimeout || typeof this.queue.changeVisibility !== 'function') return () => {};
     const timer = setInterval(() => {

@@ -1,0 +1,25 @@
+# Alert 1 from answers/step6_alerts.md, for the Loki ruler (same format as Prometheus rules, LogQL inside).
+# Backtested on 28 Nov - 5 Dec: zero before the deploy, first fires 1 Dec 09:10Z.
+groups:
+  - name: receipt-worker-logs
+    rules:
+      # A receipt handed to a second worker. That is how the 227 duplicates and 233 wrong matches started.
+      # Never happens on a healthy worker. A rare one is possible on a deploy if a receipt takes over 100s.
+      - alert: ReceiptMessagesRedelivered
+        expr: sum(count_over_time({service_name="receipt-worker", deployment_environment="prod"} |= "message received" | logfmt | attempt >= 2 [15m])) > 0
+        for: 10m
+        labels:
+          severity: page
+          team: expenses
+        annotations:
+          summary: "Receipts are being processed more than once"
+          runbook: "kubectl -n receipts rollout history deploy/receipt-worker; roll back a recent deploy first. Then check duration_ms against the queue timeout, and pod restarts."
+
+      # Database errors. Before the fix they became false "No match found"; now they retry, so Slack is enough.
+      - alert: ReceiptWorkerDatabaseErrors
+        expr: sum(count_over_time({service_name="receipt-worker", deployment_environment="prod"} |= "pg-pool" | logfmt | level="error" [15m])) > 0
+        labels:
+          severity: slack
+          team: expenses
+        annotations:
+          summary: "receipt-worker is getting Postgres pool errors"
