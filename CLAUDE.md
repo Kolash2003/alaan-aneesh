@@ -15,13 +15,13 @@ Hackathon kit (see README.md). `receipt-worker` matches uploaded receipts to car
 
 | Step | Status | Submitted |
 |------|--------|-----------|
-| 1. Triage | Done, in `answers/step1.md` | No |
-| 2. Wrong matches | Done, in `answers/step2.md` | No |
-| 3. Vanished receipts | Done, in `answers/step3.md` | No |
-| 4. Code fix | Done: worker/consumer.js, store.js, main.js, tests/incident.test.js (12/12 pass; the 6 new tests fail on the old code) | No |
-| 5. Infra fix | Done: infra/main.tf + answers/step5.md (not terraform-validated: no terraform binary here) | No |
-| 6. Observability | Done, in `answers/step6_alerts.md` (no dashboard JSON) | No |
-| 7. Postmortem | Done, in `answers/step7_postmortem.md` | No |
+| 1. Triage | Done, in `answers/step1.md` | Yes, 2026-12-07 12:05 |
+| 2. Wrong matches | Done, in `answers/step2.md` | Yes, 2026-12-07 12:05 |
+| 3. Vanished receipts | Done, in `answers/step3.md` | Yes, 2026-12-07 12:05 |
+| 4. Code fix | Done: worker/consumer.js, store.js, main.js, tests/incident.test.js (12/12 pass; the 6 new tests fail on the old code) | Yes, 2026-12-07 12:05 |
+| 5. Infra fix | Done: infra/main.tf + answers/step5.md (not terraform-validated: no terraform binary here) | Yes, 2026-12-07 12:05 |
+| 6. Observability | Done, in `answers/step6_alerts.md` (no dashboard JSON) | Yes, 2026-12-07 12:05 |
+| 7. Postmortem | Done, in `answers/step7_postmortem.md` | Yes, 2026-12-07 12:05 |
 
 ## Step 1 findings (done)
 Window: receipts uploaded 2026-12-01T00:00Z to 2026-12-04T23:59Z. Source: the `data/*.csv` exports.
@@ -165,6 +165,6 @@ Window: receipts uploaded 2026-12-01T00:00Z to 2026-12-04T23:59Z. Source: the `d
 
 ## Next
 - All steps written. Remaining:
-  - submit steps 1-7 (ask first);
+  - steps 1-7 submitted 2026-12-07 12:05 (resubmit = ask first);
   - the 2-minute pitch;
   - optionally a per-customer affected-receipts CSV for support, and a dashboard JSON.
