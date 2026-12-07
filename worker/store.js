@@ -15,6 +15,15 @@ class StoreError extends Error {
   }
 }
 
+/** saveMatch refused: the receipt already has a result, or the transaction belongs to another receipt. */
+class MatchConflict extends StoreError {
+  constructor(message, reason) {
+    super(message);
+    this.name = 'MatchConflict';
+    this.reason = reason; // 'receipt' | 'transaction'
+  }
+}
+
 const roundTrip = () => new Promise((resolve) => setImmediate(resolve));
 
 function addDays(isoDate, days) {
@@ -78,8 +87,20 @@ class Store {
     return out;
   }
 
+  /**
+   * Insert-if-absent, checked and written in one step so concurrent workers can't both win.
+   * Postgres equivalent: UNIQUE (receipt_id), plus a partial UNIQUE (transaction_id) WHERE status = 'MATCHED',
+   * with the unique violation mapped to MatchConflict.
+   */
   async saveMatch(receiptId, transactionId, status, { score = null, messageId = null, now = new Date() } = {}) {
     await roundTrip();
+    const rows = this.tables.receipt_matches;
+    if (rows.some((m) => m.receipt_id === receiptId)) {
+      throw new MatchConflict(`receipt ${receiptId} already has a result`, 'receipt');
+    }
+    if (transactionId && rows.some((m) => m.status === 'MATCHED' && m.transaction_id === transactionId)) {
+      throw new MatchConflict(`transaction ${transactionId} is already matched`, 'transaction');
+    }
     const row = {
       id: ++this.matchSeq, receipt_id: receiptId, transaction_id: transactionId, status, score,
       message_id: messageId, matched_at: now.toISOString(),
@@ -94,4 +115,4 @@ class Store {
   }
 }
 
-module.exports = { Store, StoreError };
+module.exports = { Store, StoreError, MatchConflict };

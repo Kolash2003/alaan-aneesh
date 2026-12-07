@@ -8,6 +8,7 @@
  */
 
 const cluster = require('node:cluster');
+const fs = require('node:fs');
 const os = require('node:os');
 
 const { getLogger } = require('./log');
@@ -29,15 +30,34 @@ function cpuCount() {
   return os.availableParallelism?.() ?? os.cpus().length;
 }
 
-function workerCount() {
-  return os.availableParallelism?.() ?? os.cpus().length;
+/** Contents of the cgroup v2 CPU limit, e.g. "200000 100000" for limits.cpu: 2, or null outside a container. */
+function readCpuMax() {
+  try {
+    return fs.readFileSync('/sys/fs/cgroup/cpu.max', 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * How many worker processes to fork. os.availableParallelism() reports the node's CPUs (8 on m7g.2xlarge),
+ * not the container's limit, so 8 in-process OCR workers shared a 2-CPU, 2Gi pod and were OOM-killed.
+ * WORKER_PROCESSES overrides; otherwise the cgroup CPU limit caps the host count.
+ */
+function workerCount({ env = process.env, cpuMax = readCpuMax() } = {}) {
+  const configured = Number.parseInt(env.WORKER_PROCESSES, 10);
+  if (configured > 0) return configured;
+  const host = cpuCount();
+  const [quota, period] = String(cpuMax || '').trim().split(/\s+/).map(Number);
+  if (quota > 0 && period > 0) return Math.max(1, Math.min(host, Math.floor(quota / period)));
+  return host;
 }
 
 function sqsQueue() {
   // @aws-sdk/client-sqs and ./db are provided by the production image.
   const sqs = require('@aws-sdk/client-sqs');
   const client = new sqs.SQSClient({ region: process.env.AWS_REGION || 'me-central-1' });
-  return new SqsQueue(client, sqs, process.env.QUEUE_URL);
+  return new SqsQueue(client, sqs, process.env.QUEUE_URL || process.env.SQS_QUEUE_URL);
 }
 
 async function workerLoop(workerId) {
@@ -45,8 +65,10 @@ async function workerLoop(workerId) {
   const { PgStore } = require('./db');
   const store = new PgStore(process.env.DATABASE_URL);
   const queue = sqsQueue();
-  const consumer = new Consumer(store, queue, wlog);
-  wlog.info('connected to queue', { queue_url: process.env.QUEUE_URL });
+  const consumer = new Consumer(store, queue, wlog, {
+    visibilityTimeout: Number(process.env.VISIBILITY_TIMEOUT_SECONDS) || 300,
+  });
+  wlog.info('connected to queue', { queue_url: process.env.QUEUE_URL || process.env.SQS_QUEUE_URL });
   for (;;) {
     for (const message of await queue.receive(1)) {
       try {

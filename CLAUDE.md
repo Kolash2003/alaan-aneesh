@@ -17,7 +17,7 @@ Hackathon kit (see README.md). `receipt-worker` matches uploaded receipts to car
 | 1. Triage | Done, in `answers/step1.md` | No |
 | 2. Wrong matches | Done, in `answers/step2.md` | No |
 | 3. Vanished receipts | Done, in `answers/step3.md` | No |
-| 4. Code fix | Not started | No |
+| 4. Code fix | Done: worker/consumer.js, store.js, main.js, tests/incident.test.js (12/12 pass; the 6 new tests fail on the old code) | No |
 | 5. Infra fix | Not started | No |
 | 6. Observability | Not started | No |
 | 7. Postmortem | Not started | No |
@@ -80,6 +80,21 @@ Window: receipts uploaded 2026-12-01T00:00Z to 2026-12-04T23:59Z. Source: the `d
   - 27 of 28 were preceded by that error on the same pod+proc within 10 min.
   - Not a currency problem.
 
+## Step 4 (done)
+- `store.saveMatch`: one result per receipt and one receipt per MATCHED transaction, checked and written in one step. It throws `MatchConflict` ('receipt' | 'transaction'). Prod needs the same as Postgres constraints: UNIQUE(receipt_id) + partial UNIQUE(transaction_id) WHERE status='MATCHED'.
+- `Consumer.handle`:
+  - Skips and acks a receipt already MATCHED or NO_MATCH.
+  - On a 'receipt' conflict, syncs the status and acks.
+  - On a 'transaction' conflict, re-ranks, up to 3 tries.
+  - Heartbeats `changeVisibility` every timeout/3 (option `visibilityTimeout`, from env `VISIBILITY_TIMEOUT_SECONDS`, default 300).
+  - `loadCandidates` no longer swallows DB errors, so the message isn't acked and is retried.
+- `workerCount({env, cpuMax})`: `WORKER_PROCESSES` env > cgroup v2 `/sys/fs/cgroup/cpu.max` > host CPUs.
+- The queue URL reads `QUEUE_URL || SQS_QUEUE_URL` (the live deployment uses SQS_QUEUE_URL).
+- Tests are in `tests/incident.test.js`: redelivery, concurrent duplicate, two receipts racing for one transaction, DB error, heartbeat, workerCount.
+- Not done:
+  - A FAILED status for poison receipts. An OOM kill can't run code, so the DLQ alarm and redrive cover it (steps 5 and 6).
+  - Cleaning up the existing 460 bad rows (a data fix, see the postmortem).
+
 ## Working theory (all proven in steps 2 and 3; kept for reference)
 1. **OOM kills:** the deploy runs OCR in-process. `workerCount()` (`worker/main.js:33`) uses the host CPU count (8 on m7g.2xlarge), not the 2-CPU limit, so about 8 OCR processes share 2Gi. `k8s/kubectl_events.json` has 92 OOMKilled and 23 BackOff events.
 2. **Wrong or duplicate matches:**
@@ -106,9 +121,9 @@ Window: receipts uploaded 2026-12-01T00:00Z to 2026-12-04T23:59Z. Source: the `d
    The only alarm is on backlog and goes to Slack. Nothing pages, no DLQ alarm, no oldest-message-age alarm.
 
 ## Next
-- Step 4: code fix + tests that fail on the old code. Ideas:
-  - `workerCount` from the cgroup CPU limit or an env var.
-  - Idempotency: skip a receipt that is already MATCHED or NO_MATCH, and upsert in saveMatch.
-  - Heartbeat `changeVisibility` while processing.
-  - `loadCandidates` must throw (don't ack).
-  - Optionally enforce MIN_SCORE.
+- Step 5: infra/main.tf:
+  - Match the live deployment (namespace receipts, SQS_QUEUE_URL, replicas 3).
+  - WORKER_PROCESSES and memory.
+  - visibility_timeout.
+  - A DLQ alarm that pages.
+  - Fix the redrive permission drift.
